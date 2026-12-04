@@ -63,6 +63,8 @@ body.day .phase{background:linear-gradient(135deg,#5a3a17,#2c1f12)}
 .pl.dead{opacity:.5}.pl.dead .nm{text-decoration:line-through}.pl.off .av{filter:grayscale(1);opacity:.5}
 .pl small{color:var(--mute);margin-inline-start:auto;white-space:nowrap}
 .res{margin:6px 0 0;padding:0;list-style:none}.res li{padding:6px 0;border-bottom:1px dashed var(--line)}
+.vc{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.vc .st{font-size:15px;color:var(--mute);flex:1 1 160px}
+.vchip{font-size:13px;border:1px solid var(--line);border-radius:999px;padding:2px 10px;color:var(--mute)}
 .host{border-color:#6b5a2a;background:#2a2312}.host h2{color:var(--day);font-size:18px}
 details.rules{margin-top:14px;background:var(--panel);border:1.5px solid var(--line);border-radius:18px;padding:12px 18px}
 details.rules summary{cursor:pointer;font-weight:700;min-height:32px}
@@ -99,6 +101,8 @@ details.rules ul{margin:6px 0 0;padding-inline-start:20px;color:var(--mute);font
     <li>الليل: المافيا تختار ضحية، والطبيب يحمي واحد، والمحقق يكشف واحد. والمواطنين يختارون مين يشكّون فيه للتمويه.</li>
     <li>النهار: تنعلن الضحية، تتناقشون بالقروب أو المكالمة، وبعدها تصويت. الأكثر أصوات يطلع، والتعادل ما يطلّع أحد.</li>
     <li>المواطنين يفوزون لو طلّعوا كل المافيا، والمافيا تفوز لو صار عددها يساوي الباقين.</li>
+    <li>النقاش بالنهار بالدور: كل واحد له وقت، يفتح مايكه ويتكلم والباقين يسمعون، ويضغط "خلصت" لو انتهى قبل وقته. بعدها التصويت.</li>
+    <li>المكالمة الصوتية: بالنهار يتكلم صاحب الدور بس، بالليل المايكات تنقفل والمافيا بس تسمع بعضها، والميت يسمع وما يتكلم.</li>
     <li>جوال صاحب الغرفة يدير اللعبة، فلازم يبقى مفتوح على الصفحة.</li>
   </ul></details>
 </main>
@@ -115,8 +119,9 @@ const PREFIX='mafia-ar-v1-',ABC='ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const ls={get(k){try{return JSON.parse(localStorage.getItem(k))}catch(e){return null}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}},del(k){try{localStorage.removeItem(k)}catch(e){}}};
 const rid=n=>Array.from(crypto.getRandomValues(new Uint8Array(n)),x=>ABC[x%ABC.length]).join('');
 let myPid=ls.get('maf-pid');if(!myPid){myPid=rid(12);ls.set('maf-pid',myPid)}
-let peer=null,isHost=false,code='',myName='',hostConn=null,VIEW=null,stAt=0,showRole=false,dlen=120,retryT=null;
-let H=null;const conns=new Map();
+let peer=null,isHost=false,code='',myName='',hostConn=null,VIEW=null,stAt=0,showRole=false,dlen=45,turnMic=false,lastSp=null,retryT=null;
+let H=null;const conns=new Map(),VO=new Map();
+let voiceOn=false,LS=null,micMuted=false,voiceErr='';const calls=new Map();
 
 function status(t,on){$('stat').textContent=t;$('stat').classList.toggle('on',!!on)}
 function err(t){$('err').textContent=t||''}
@@ -129,9 +134,10 @@ function hostOpen(c,resume){
   if(peer)try{peer.destroy()}catch(e){}
   peer=new Peer(PREFIX+code,{debug:0});
   peer.on('open',()=>{status('الغرفة مفتوحة',true);location.hash=code;if(!H){H={ph:'lobby',lob:[{pid:myPid,name:myName}],g:'',dt:dlen}}hSave();hSend();});
+  wireCall();
   peer.on('connection',c=>{
     c.on('data',d=>hostMsg(c,d));
-    c.on('close',()=>{if(conns.get(c.pid)===c){conns.delete(c.pid);if(H&&H.ph==='lobby')H.lob=H.lob.filter(x=>x.pid!==c.pid);hSend()}});
+    c.on('close',()=>{if(conns.get(c.pid)===c){conns.delete(c.pid);VO.delete(c.pid);if(H&&H.ph==='lobby')H.lob=H.lob.filter(x=>x.pid!==c.pid);hSend()}});
   });
   peer.on('disconnected',()=>{status('يعيد الاتصال…');setTimeout(()=>{try{peer.reconnect()}catch(e){}},1500)});
   peer.on('error',e=>{
@@ -152,13 +158,17 @@ function hostMsg(c,d){
     }
     hSend();return;
   }
+  if(d.t==='voice'&&c.pid){hostVoice(c.pid,c.peer,!!d.on);return}
   if(c.pid)hostAct(c.pid,d);
 }
+function hostVoice(pid,id,on){if(on&&typeof id==='string')VO.set(pid,id);else VO.delete(pid);hSend()}
+function nameOf(pid){const p=(H&&H.pl||[]).find(x=>x.pid===pid)||(H&&H.lob||[]).find(x=>x.pid===pid);return p?p.name:'؟'}
 function hostAct(pid,d){
   if(!H||!H.pl)return;
   const p=H.pl.find(x=>x.pid===pid);if(!p||!p.alive)return;
   const n=H.pl.length,t=d.x;
   if(d.t==='ready'&&H.ph==='roles')p.rdy=true;
+  if(d.t==='pass'&&H.ph==='day'&&H.ord&&H.pl[H.ord[H.si]]===p){hNextSpeaker();return}
   if(d.t==='act'&&H.ph==='night'&&Number.isInteger(t)&&t>=0&&t<n&&H.pl[t].alive)p.act={d:H.d,t};
   if(d.t==='vote'&&H.ph==='vote'&&Number.isInteger(t)&&(t===-1||(t>=0&&t<n&&H.pl[t].alive&&H.pl[t]!==p)))p.vote={d:H.d,t};
   hostTick(true);
@@ -188,8 +198,10 @@ function hNightEnd(){
   const k=tgt>=0&&tgt!==sv?tgt:-1;
   if(k>=0){H.pl[k].alive=false;H.pl[k].rev=true}
   H.an={k,sv:tgt>=0&&tgt===sv?1:0};
-  if(!hWin()){H.ph='day';H.dl=Date.now()+H.dt*1000}
+  if(!hWin())hDay();
 }
+function hDay(){const al=H.pl.map((p,i)=>p.alive?i:-1).filter(i=>i>=0),r=H.d%al.length;H.ord=[...al.slice(r),...al.slice(0,r)];H.si=0;H.ph='day';H.dl=Date.now()+H.dt*1000}
+function hNextSpeaker(){H.si++;if(H.si>=H.ord.length){H.ph='vote';H.dl=Date.now()+60000}else H.dl=Date.now()+H.dt*1000;hSave();hSend()}
 function hTally(){const c=Array(H.pl.length).fill(0);let n=0;H.pl.forEach(p=>{if(p.alive&&p.vote&&p.vote.d===H.d){n++;if(p.vote.t>=0)c[p.vote.t]++}});return{c,n}}
 function hVoteEnd(){
   const {c}=hTally(),mx=Math.max(...c),top=c.map((x,i)=>x===mx?i:-1).filter(i=>i>=0);
@@ -204,7 +216,7 @@ function hostTick(force){
   const now=Date.now(),before=H.ph+H.d,alive=H.pl.filter(p=>p.alive);
   if(H.ph==='roles'&&(H.pl.every(p=>p.rdy)||now>H.dl))hNight();
   else if(H.ph==='night'&&(alive.every(p=>p.act&&p.act.d===H.d)||now>H.dl))hNightEnd();
-  else if(H.ph==='day'&&now>H.dl){H.ph='vote';H.dl=now+60000}
+  else if(H.ph==='day'&&now>H.dl)hNextSpeaker();
   else if(H.ph==='vote'&&(hTally().n>=alive.length||now>H.dl))hVoteEnd();
   else if(H.ph==='result'&&now>H.dl)hNight();
   const ch=before!==H.ph+H.d;if(ch)hSave();
@@ -213,11 +225,13 @@ function hostTick(force){
 setInterval(()=>hostTick(false),1000);
 function viewFor(pid){
   const v={t:'st',code,ph:H.ph,g:H.g||''};
+  v.vl=[...VO].map(([q,id])=>({id,n:nameOf(q),i:H.pl?H.pl.findIndex(p=>p.pid===q):-1}));
   if(H.ph==='lobby'){v.lob=H.lob.map(x=>[x.name,x.pid===pid?1:0,x.pid===myPid||conns.has(x.pid)?1:0]);return v}
   const end=H.ph==='end';
   Object.assign(v,{d:H.d,dt:H.dt,left:Math.max(0,Math.ceil((H.dl-Date.now())/1000)),an:H.an,w:H.w,
     pl:H.pl.map(p=>[p.name,p.alive?1:0,p.rev||end?p.role:'',p.pid===myPid||conns.has(p.pid)?1:0,H.ph==='roles'?(p.rdy?1:0):0])});
   if(H.ph==='vote'){const t=hTally();v.c=t.c;v.nv=t.n}
+  if(H.ph==='day'&&H.ord){v.sp=H.ord[H.si];v.nx=H.ord.slice(H.si+1)}
   if(H.ph==='night')v.na=H.pl.filter(p=>p.alive&&p.act&&p.act.d===H.d).length;
   const i=H.pl.findIndex(p=>p.pid===pid);
   if(i>=0){const p=H.pl[i];v.me={i,r:p.role,rdy:p.rdy?1:0,a:p.act&&p.act.d===H.d?p.act.t:null,v:p.vote&&p.vote.d===H.d?p.vote.t:null};
@@ -228,7 +242,7 @@ function viewFor(pid){
 function hSend(){
   lastSend=Date.now();if(!H)return;
   for(const [pid,c] of conns){if(c.open)try{c.send(viewFor(pid))}catch(e){}}
-  VIEW=viewFor(myPid);stAt=Date.now();render();
+  VIEW=viewFor(myPid);stAt=Date.now();render();syncVoice();
 }
 
 /* ================= PLAYER ================= */
@@ -236,6 +250,7 @@ function joinRoom(c){
   code=c;isHost=false;status('يتصل…');err('');
   if(peer)try{peer.destroy()}catch(e){}
   peer=new Peer({debug:0});
+  wireCall();
   peer.on('open',connectHost);
   peer.on('error',e=>{
     if(e.type==='peer-unavailable'){if(VIEW){status('المضيف مو متصل، يحاول…');clearTimeout(retryT);retryT=setTimeout(connectHost,3000)}else{status('غير متصل');err('ما لقينا غرفة بهالكود. تأكد منه، أو إن صاحب الغرفة فاتح الصفحة.');showStart(true)}}
@@ -246,11 +261,66 @@ function joinRoom(c){
 function connectHost(){
   if(!peer||peer.destroyed)return;
   const c=peer.connect(PREFIX+code,{reliable:true});hostConn=c;
-  c.on('open',()=>{status('متصل',true);location.hash=code;ls.set('maf-room',{code,t:Date.now()});c.send({t:'hello',pid:myPid,name:myName});$('startBox').classList.add('hide')});
-  c.on('data',d=>{if(d&&d.t==='st'&&typeof d.ph==='string'){if(VIEW&&VIEW.g!==d.g)showRole=false;VIEW=d;stAt=Date.now();render()}});
+  c.on('open',()=>{status('متصل',true);location.hash=code;ls.set('maf-room',{code,t:Date.now()});c.send({t:'hello',pid:myPid,name:myName});if(voiceOn)c.send({t:'voice',on:true});$('startBox').classList.add('hide')});
+  c.on('data',d=>{if(d&&d.t==='st'&&typeof d.ph==='string'){if(VIEW&&VIEW.g!==d.g)showRole=false;VIEW=d;stAt=Date.now();render();syncVoice()}});
   c.on('close',()=>{if(hostConn!==c)return;status('انقطع، يحاول يرجع…');clearTimeout(retryT);retryT=setTimeout(connectHost,2500)});
 }
-function send(o){if(isHost)hostAct(myPid,o);else if(hostConn&&hostConn.open)hostConn.send(o)}
+function send(o){if(isHost&&o.t==='voice'){hostVoice(myPid,peer&&peer.id,!!o.on);return}if(isHost)hostAct(myPid,o);else if(hostConn&&hostConn.open)hostConn.send(o)}
+
+/* ================= VOICE ================= */
+function wireCall(){peer.on('call',call=>{if(!voiceOn||!LS){try{call.close()}catch(e){}return}if(calls.has(call.peer))dropCall(call.peer);const local=LS.clone();attach(call,local);call.answer(local)})}
+function attach(call,local){
+  const ent={call,local,audio:null};calls.set(call.peer,ent);
+  call.on('stream',rs=>{if(calls.get(call.peer)!==ent)return;if(!ent.audio){const a=document.createElement('audio');a.autoplay=true;a.setAttribute('playsinline','');a.className='hide';document.body.appendChild(a);ent.audio=a}ent.audio.srcObject=rs;ent.audio.play().catch(()=>{});applyVoice();render()});
+  call.on('close',()=>{if(calls.get(call.peer)===ent){dropCall(call.peer);render()}});
+  call.on('error',()=>{if(calls.get(call.peer)===ent)dropCall(call.peer)});
+  applyVoice();
+}
+function dropCall(id){const c=calls.get(id);if(!c)return;calls.delete(id);try{c.call.close()}catch(e){}c.local.getTracks().forEach(t=>t.stop());if(c.audio){c.audio.srcObject=null;c.audio.remove()}}
+async function voiceJoin(){
+  voiceErr='';
+  try{LS=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}})}
+  catch(e){voiceErr='ما قدرنا نوصل للمايك. اسمح للمتصفح يستخدم المايكروفون وجرّب مرة ثانية.';render();return}
+  voiceOn=true;micMuted=false;send({t:'voice',on:true});render();syncVoice();
+}
+function voiceLeave(){voiceOn=false;send({t:'voice',on:false});[...calls.keys()].forEach(dropCall);if(LS)LS.getTracks().forEach(t=>t.stop());LS=null;render()}
+function syncVoice(){
+  if(!voiceOn||!LS||!peer||!peer.id)return;
+  const vl=(VIEW&&VIEW.vl)||[],ids=new Set(vl.map(v=>v.id));
+  [...calls.keys()].forEach(id=>{if(!ids.has(id))dropCall(id)});
+  vl.forEach(v=>{if(typeof v.id==='string'&&v.id!==peer.id&&!calls.has(v.id)&&peer.id<v.id){const local=LS.clone();const call=peer.call(v.id,local);if(call)attach(call,local)}});
+  applyVoice();
+}
+function voiceRule(){
+  const V=VIEW||{},ph=V.ph,me=V.me,pl=V.pl||[];
+  if(!ph||ph==='lobby'||ph==='end')return{talk:()=>true,hear:()=>true,t:'🎙️ الكل يتكلم'};
+  if(!me)return{talk:()=>false,hear:()=>ph!=='night',t:'👀 تتفرج: تسمع بس'};
+  const alive=pl[me.i]&&pl[me.i][1]===1,mates=me.m||[];
+  if(ph==='night'){
+    if(alive&&me.r==='m')return{talk:j=>mates.includes(j),hear:j=>mates.includes(j),t:'🔪 الليل: تتكلم مع جماعتك المافيا بس'};
+    return{talk:()=>false,hear:()=>false,t:'🌙 الليل: المايكات مقفلة، نام!'};
+  }
+  if(!alive)return{talk:()=>false,hear:()=>true,t:'💀 أنت ميت: تسمع بس'};
+  if(ph==='day'){const mine=V.sp===me.i;return{talk:()=>mine&&turnMic,hear:()=>true,t:mine?(turnMic?'🔴 دورك والمايك مفتوح':'🎤 دورك! افتح المايك وتكلم'):`🎤 يتكلم الحين: ${pl[V.sp]?pl[V.sp][0]:''}`}}
+  if(ph==='vote')return{talk:()=>false,hear:()=>true,t:'🗳️ التصويت: المايكات مقفلة'};
+  return{talk:()=>true,hear:()=>true,t:'🎙️ الكل يتكلم'};
+}
+function applyVoice(){
+  const sp=VIEW&&VIEW.ph==='day'?VIEW.sp:null;if(sp!==lastSp){turnMic=false;lastSp=sp}
+  const r=voiceRule(),vl=(VIEW&&VIEW.vl)||[];
+  for(const [id,c] of calls){
+    const v=vl.find(x=>x.id===id),j=v?v.i:-1;
+    const talk=r.talk(j)&&!micMuted;c.local.getAudioTracks().forEach(t=>t.enabled=talk);
+    if(c.audio)c.audio.muted=!r.hear(j);
+  }
+}
+function voiceCard(){
+  const vl=(VIEW&&VIEW.vl)||[];
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)return'';
+  if(!voiceOn)return`<section class="card"><div class="vc"><span class="st">🎧 مكالمة صوتية داخل اللعبة${vl.length?` (فيها ${ar(vl.length)})`:''}. بالليل تنقفل المايكات، والمافيا تسمع بعضها بس.</span><button class="btn" id="vJoin">🎙️ انضم للصوت</button></div>${voiceErr?`<p class="err">${esc(voiceErr)}</p>`:''}</section>`;
+  const r=voiceRule(),live=[...calls.values()].filter(c=>c.audio).length;
+  return`<section class="card"><div class="vc"><span class="st">${r.t}${micMuted?' · مايكك مكتوم':''}</span><button class="btn gh" id="vMute">${micMuted?'🔇 افتح المايك':'🎙️ اكتم'}</button><button class="btn gh" id="vLeave">اطلع</button></div><div class="row">${vl.map(v=>`<span class="vchip">${v.id===peer.id?'أنت':esc(v.n)}${v.id===peer.id||calls.get(v.id)?.audio?' 🔊':' …'}</span>`).join('')}</div>${vl.length>1&&!live?'<p class="mute" style="margin-top:6px">يتصل بالباقين…</p>':''}</section>`;
+}
 
 /* ================= RENDER ================= */
 const av=(i,name)=>`<span class="av" style="background:${COL[i%COL.length]}">${esc([...String(name)][0]||'؟')}</span>`;
@@ -265,14 +335,15 @@ function render(){
     const L=V.lob||[];
     h+=`<section class="card" style="text-align:center"><p class="mute">كود الغرفة</p><div class="codeBig">${esc(V.code)}</div><p class="link">${esc(linkFor(V.code))}</p><div class="row" style="justify-content:center"><button class="btn" id="shareB">📤 أرسل الرابط لأصحابك</button></div><p class="mute" id="shareMsg" style="margin-top:6px"></p></section>`;
     h+=`<section class="card"><h2>اللاعبين (${ar(L.length)})</h2><div class="pls">${L.map((p,k)=>`<div class="pl${p[2]?'':' off'}">${av(k,p[0])}<span class="nm">${esc(p[0])}</span>${p[1]?'<small>أنت</small>':''}</div>`).join('')}</div><p class="mute" style="margin-top:10px">${L.length<4?`تحتاجون ${ar(4-L.length)} لاعبين زيادة على الأقل.`:'جاهزين! الأحلى من ٦ لاعبين وفوق.'}</p></section>`;
-    if(isHost)h+=`<section class="card host"><h2>أنت صاحب الغرفة</h2><p class="mute">جوالك يدير اللعبة، فخلّه مفتوح على هالصفحة لين تخلصون.</p><div class="row"><span>وقت النقاش:</span><div class="seg" id="dl">${[60,120,180].map(s=>`<button data-s="${s}" aria-pressed="${s===dlen}">${ar(s/60)} د</button>`).join('')}</div></div><div class="row"><button class="btn red w" id="startB" ${L.length<4?'disabled':''}>وزّع الأدوار وابدأ</button></div></section>`;
+    if(isHost)h+=`<section class="card host"><h2>أنت صاحب الغرفة</h2><p class="mute">جوالك يدير اللعبة، فخلّه مفتوح على هالصفحة لين تخلصون.</p><div class="row"><span>وقت كل متكلم بالنهار:</span><div class="seg" id="dl">${[30,45,60,90].map(s=>`<button data-s="${s}" aria-pressed="${s===dlen}">${ar(s)} ث</button>`).join('')}</div></div><div class="row"><button class="btn red w" id="startB" ${L.length<4?'disabled':''}>وزّع الأدوار وابدأ</button></div></section>`;
     else h+=`<section class="card"><p class="mute">ننتظر صاحب الغرفة يبدأ اللعبة…</p></section>`;
-    v.innerHTML=h;return;
+    h+=voiceCard();v.innerHTML=h;applyVoice();return;
   }
   const ph=V.ph,pl=V.pl,me=V.me,i=me?me.i:-1,alive=k=>pl[k][1]===1,nm=k=>esc(pl[k][0]),rr=k=>pl[k][2]?`${RI[pl[k][2]]} ${RN[pl[k][2]]}`:'';
-  const PH={roles:['🃏','توزيع الأدوار'],night:['🌙',`الليلة ${ar(V.d)}`],day:['☀️',`نهار ${ar(V.d)}: النقاش`],vote:['🗳️','التصويت'],result:['⚖️','نتيجة التصويت'],end:['🏁','انتهت اللعبة']}[ph]||['',''];
+  const PH={roles:['🃏','توزيع الأدوار'],night:['🌙',`الليلة ${ar(V.d)}`],day:['☀️',`نهار ${ar(V.d)}: الكلام بالدور`],vote:['🗳️','التصويت'],result:['⚖️','نتيجة التصويت'],end:['🏁','انتهت اللعبة']}[ph]||['',''];
   h+=`<div class="phase"><span class="ic">${PH[0]}</span><div><h2>${PH[1]}</h2><span class="mute">${ar(pl.filter((_,k)=>alive(k)).length)} أحياء من ${ar(pl.length)} · غرفة ${esc(V.code)}</span></div>${ph!=='end'?`<span class="t" id="tm">${mm(left())}</span>`:''}</div>`;
   if(!me)h+=`<div class="ann">اللعبة شغالة وأنت تتفرج. تدخل الجولة الجاية.</div>`;
+  h+=voiceCard();
   const a=V.an||{};
   if(ph==='day'||ph==='vote')h+=`<div class="ann">${a.k>=0?`💀 انقتل ${nm(a.k)} الليلة، وكان ${rr(a.k)}`:a.sv?'💉 المافيا حاولت تقتل، بس الطبيب أنقذ الضحية!':'🌙 ليلة هادية، ما انقتل أحد'}</div>`;
   if(ph==='result')h+=`<div class="ann">${a.e>=0?`⚖️ طلع ${nm(a.e)} بالتصويت، وكان ${rr(a.e)}`:'⚖️ تعادل أو ما أحد صوّت، ما طلع أحد'}</div>`;
@@ -297,12 +368,16 @@ function render(){
       h+=`<section class="card"><h2>${Q}</h2><p class="mute">الكل يختار بالليل عشان ما ينكشف أحد. تقدر تغيّر قبل الصبح. (اختار ${ar(V.na||0)} من ${ar(pl.filter((_,k)=>alive(k)).length)})</p><div class="grid">${pl.map((p,k)=>can(k)?`<button class="pick ${r==='m'?'m':''}${me.a===k?' sel':''}" data-x="${k}">${av(k,p[0])}<span>${esc(p[0])}</span></button>`:'').join('')}</div></section>`;
     }
     if(ph==='vote'){const c=V.c||[];h+=`<section class="card"><h2>مين تطرد؟</h2><p class="mute">صوّت ${ar(V.nv||0)} من ${ar(pl.filter((_,k)=>alive(k)).length)}. الأكثر أصوات يطلع، والتعادل ما يطلّع أحد.</p><div class="grid">${pl.map((p,k)=>alive(k)&&k!==i?`<button class="pick${me.v===k?' sel':''}" data-x="${k}">${av(k,p[0])}<span>${esc(p[0])}</span><span class="vc">${c[k]?ar(c[k]):''}</span></button>`:'').join('')}<button class="pick${me.v===-1?' sel':''}" data-x="-1"><span class="av">–</span><span>امتناع</span></button></div></section>`}
-    if(ph==='day')h+=`<section class="card"><h2>تناقشوا!</h2><p class="mute">بالقروب أو بالمكالمة: مين تشكّون فيه؟ لما يخلص الوقت يبدأ التصويت.</p></section>`;
+    if(ph==='day'){
+      const sp=V.sp,nx=(V.nx||[]).map(k=>nm(k)).join('، ');
+      if(sp===i)h+=`<section class="card" style="text-align:center;border-color:var(--day)"><h2>🎤 دورك تتكلم!</h2><p class="mute">دافع عن نفسك أو قل مين تشك فيه. لما يخلص وقتك ينقفل المايك.</p><div class="row" style="justify-content:center">${voiceOn?`<button class="btn ${turnMic?'red':''}" id="micB">${turnMic?'🔴 المايك مفتوح، اضغط تقفله':'🎙️ افتح المايك'}</button>`:'<span class="mute">انضم للصوت تحت عشان يسمعونك</span>'}<button class="btn gh" id="passB">خلصت ✋</button></div>${nx?`<p class="mute" style="margin-top:8px">بعدك: ${nx}</p>`:''}</section>`;
+      else h+=`<section class="card"><h2>🎤 يتكلم الحين: ${sp>=0&&pl[sp]?nm(sp):''}</h2><p class="mute">${nx?'بعده: '+nx:'هو آخر واحد، بعده التصويت'}</p></section>`;
+    }
   }
   h+=`<section class="card"><h2>اللاعبين</h2><div class="pls">${pl.map((p,k)=>`<div class="pl${p[1]?'':' dead'}${p[3]?'':' off'}">${av(k,p[0])}<span class="nm">${esc(p[0])}</span><small>${k===i?'أنت ':''}${p[2]?RI[p[2]]+' '+RN[p[2]]:p[1]?(p[3]?'':'غير متصل'):'💀'}</small></div>`).join('')}</div></section>`;
   if(isHost)h+=`<section class="card host"><h2>تحكم صاحب الغرفة</h2><div class="row">${ph!=='end'?'<button class="btn gh" id="skipB">تخطَّ الوقت</button><button class="btn gh" id="stopB">أنهِ اللعبة</button>':'<button class="btn red" id="newB">لعبة جديدة بنفس الغرفة</button>'}</div></section>`;
   else if(ph==='end')h+=`<section class="card"><p class="mute">صاحب الغرفة يقدر يبدأ لعبة جديدة، وتبقون بنفس الغرفة.</p></section>`;
-  v.innerHTML=h;
+  v.innerHTML=h;applyVoice();
 }
 setInterval(()=>{const t=$('tm');if(t)t.textContent=mm(left())},500);
 
@@ -316,6 +391,11 @@ $('view').addEventListener('click',async e=>{
   const b=e.target.closest('button');if(!b)return;
   if(b.id==='roleB'){showRole=!showRole;render()}
   if(b.id==='rdyB')send({t:'ready'});
+  if(b.id==='vJoin')voiceJoin();
+  if(b.id==='vLeave')voiceLeave();
+  if(b.id==='vMute'){micMuted=!micMuted;applyVoice();render()}
+  if(b.id==='micB'){turnMic=!turnMic;applyVoice();render()}
+  if(b.id==='passB'){turnMic=false;applyVoice();send({t:'pass'})}
   if(b.dataset.x!==undefined)send({t:VIEW.ph==='vote'?'vote':'act',x:+b.dataset.x});
   if(b.dataset.s&&isHost){dlen=+b.dataset.s;if(H)H.dt=dlen;render()}
   if(b.id==='startB')hostStart();
